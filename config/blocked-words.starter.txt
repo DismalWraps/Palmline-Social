@@ -1,0 +1,31 @@
+# A short starter list for the word filter (BLOCKED_WORDS_FILE).
+#
+# The filter is empty unless BLOCKED_WORDS_FILE names a file. This list is
+# a starting point for an operator, not a policy: copy it, then add or drop
+# words for your community. One word per line; "#" starts a comment.
+#
+# How the words are used (see crates/palmline-api/src/words.rs):
+# - chat: a listed word standing on its own is masked as "****";
+# - names (players, crews, tags, sessions): a name whose letters contain a
+#   listed word of 4 or more letters is refused, so keep short or common
+#   word parts out of this list, or harmless names get refused.
+#
+# Reports and moderation stay the main tool; the filter takes only the
+# obvious cases.
+
+# Slurs
+faggot
+fagot
+nigger
+nigga
+retard
+tranny
+
+# Strong insults
+cunt
+whore
+slut
+
+# Harassment
+kys
+killyourself

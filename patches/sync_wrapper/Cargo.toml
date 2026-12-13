@@ -1,0 +1,12 @@
+[package]
+name = "sync_wrapper"
+version = "1.0.3"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Palmline stand-in: a wrapper that is Sync because it only hands out its value through &mut"
+publish = false
+
+[features]
+futures = []
+
+[dependencies]

@@ -1,0 +1,16 @@
+[package]
+name = "palmline-bots"
+description = "Headless players for Palmline's session hub: load tests, cheat tests, loopback tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+palmline-net.workspace = true
+palmline-social-proto.workspace = true
+palmline-hub.workspace = true
+
+[lints]
+workspace = true

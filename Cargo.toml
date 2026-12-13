@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# A larp-rt checkout (or a link to one) for the shared session logic.
+exclude = ["deps"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+palmline-social-proto = { path = "crates/palmline-social-proto" }
+palmline-hub = { path = "crates/palmline-hub" }
+palmline-bots = { path = "crates/palmline-bots" }
+# The session logic, the hub frames and the game's client end
+# (GPL-3.0-or-later), from a larp-rt checkout at deps/larp-rt.
+palmline-net = { path = "deps/larp-rt/crates/palmline-net" }
+# netcode's socket-free server and client (MIT OR Apache-2.0, taken under MIT).
+renetcode = "2.0.0"
+# Ed25519 tickets (BSD-3-Clause); no rand, the keys come from renetcode's OS randomness.
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi"] }
+# JSON for the API and the hub's internal channel (MIT OR Apache-2.0, taken under MIT).
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+# The hub's side of the internal WebSocket, no TLS (MIT OR Apache-2.0, taken under MIT).
+tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
+# Property tests (MIT OR Apache-2.0); no fork or timeout support needed.
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Password hashing is slow in unoptimised builds; tests hash a lot.
+# Our own stand-in for sync_wrapper (the upstream crate is Apache-2.0 only).
+[patch.crates-io]
+sync_wrapper = { path = "patches/sync_wrapper" }
+
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+debug = "line-tables-only"

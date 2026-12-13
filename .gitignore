@@ -1,0 +1,7 @@
+/target/
+/deps/
+# Development keys and local data, made at run time.
+/social-dev/
+*.key
+*.secret
+.env

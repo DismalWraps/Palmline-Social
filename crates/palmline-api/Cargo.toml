@@ -1,0 +1,51 @@
+[package]
+name = "palmline-api"
+description = "Palmline social API: accounts, login, profiles, sessions and the tickets for the hub."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "palmline-api"
+path = "src/main.rs"
+
+[[bin]]
+name = "palmline-admin"
+path = "src/bin/palmline-admin.rs"
+
+[[bin]]
+name = "palmline-fake-discord"
+path = "src/bin/palmline-fake-discord.rs"
+
+[dependencies]
+palmline-net.workspace = true
+palmline-social-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# HTTP and WebSocket server (MIT); no TLS: it ends at the reverse proxy.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "form", "tokio", "ws", "matched-path"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util"] }
+# Postgres, runtime queries with bound parameters, embedded migrations;
+# no TLS features: the database is on the same host or network (MIT OR Apache-2.0, taken under MIT).
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "chrono", "json"] }
+# Password hashing (argon2id), HMAC, SHA-256: RustCrypto (MIT OR Apache-2.0, taken under MIT).
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
+hmac = "0.13.0"
+sha2 = "0.11.3"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
+# NFC/NFKD for names (MIT OR Apache-2.0, taken under MIT).
+unicode-normalization = "0.1.26"
+# At-rest encryption of cloud saves: XChaCha20-Poly1305 (RustCrypto, MIT OR Apache-2.0, taken under MIT).
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+palmline-hub.workspace = true
+palmline-bots.workspace = true
+tungstenite.workspace = true
+
+[lints]
+workspace = true

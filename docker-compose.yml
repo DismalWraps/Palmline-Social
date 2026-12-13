@@ -1,0 +1,84 @@
+# Palmline social: the local development stack on one PC.
+#
+#   db            Postgres, data in $PALMLINE_SOCIAL_DEV/pg, port 127.0.0.1:15432
+#   api           the API on 127.0.0.1:8080 (the hubs' channel stays inside)
+#   hub           the session hub on 127.0.0.1:27660/udp, linked to the API
+#   fake-discord  a stand-in for Discord's login on 127.0.0.1:8090 (development only)
+#
+# Everything this stack writes lives in PALMLINE_SOCIAL_DEV, a folder you
+# choose outside the repository: secrets/ (made by `palmline-admin
+# dev-secrets`) and pg/ (the database). See README.md.
+# PALMLINE_LARP_RT points at a larp-rt checkout (default: deps/larp-rt).
+
+name: palmline-social
+
+services:
+  db:
+    image: postgres:17-alpine
+    env_file: ${PALMLINE_SOCIAL_DEV:?set PALMLINE_SOCIAL_DEV to the folder for local data and secrets}/secrets/db.env
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - ${PALMLINE_SOCIAL_DEV}/pg:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${PALMLINE_PG_PORT:-15432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U palmline -d palmline"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: api
+      additional_contexts:
+        larp: ${PALMLINE_LARP_RT:-./deps/larp-rt}
+    image: palmline-social-api:dev
+    env_file: ${PALMLINE_SOCIAL_DEV}/secrets/api.env
+    environment:
+      API_BIND: 0.0.0.0:8080
+      INTERNAL_BIND: 0.0.0.0:8081
+      PUBLIC_BASE_URL: http://127.0.0.1:8080
+      HUB_PUBLIC_ADDR: 127.0.0.1:27660
+      DISCORD_WEB_BASE: http://127.0.0.1:8090
+      DISCORD_API_BASE: http://fake-discord:8090/api
+      DISCORD_CDN_BASE: http://fake-discord:8090
+      DISCORD_ALLOW_HTTP: "1"
+      RUST_LOG: info
+    volumes:
+      - ${PALMLINE_SOCIAL_DEV}/secrets:/secrets:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  hub:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: hub
+      additional_contexts:
+        larp: ${PALMLINE_LARP_RT:-./deps/larp-rt}
+    image: palmline-social-hub:dev
+    command: ["serve", "--dir", "/secrets", "--bind", "0.0.0.0:27660", "--api", "ws://api:8081/internal/hub", "--link-key-file", "/secrets/hub-link.secret", "--hub-id", "local-1", "--stats", "60"]
+    volumes:
+      - ${PALMLINE_SOCIAL_DEV}/secrets:/secrets:ro
+    ports:
+      - "127.0.0.1:27660:27660/udp"
+    depends_on:
+      - api
+
+  fake-discord:
+    image: palmline-social-api:dev
+    entrypoint: ["palmline-fake-discord"]
+    env_file: ${PALMLINE_SOCIAL_DEV}/secrets/fake-discord.env
+    environment:
+      FAKE_DISCORD_BIND: 0.0.0.0:8090
+      PUBLIC_BASE_URL: http://127.0.0.1:8080
+    ports:
+      - "127.0.0.1:8090:8090"
+    depends_on:
+      - api
