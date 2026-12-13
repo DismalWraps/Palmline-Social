@@ -162,3 +162,61 @@ async fn crew_chat_round_trip_with_history_delete_mute_and_limits() {
     assert_eq!(r.status, 201);
     app.stop().await;
 }
+
+#[tokio::test]
+async fn crew_look_is_locked_after_creation_and_each_change() {
+    let Some(app) = App::start(|_| {}).await else { return };
+    let (l, _) = app.signup("look8", "Looklead").await;
+    let (x, _) = app.signup("lookx8", "Lookout").await;
+    let c = app.post("/v1/crews", Some(&token(&l)), json!({ "name": "Palm Shades", "tag": "PS", "join_mode": "invite" })).await;
+    assert_eq!(c.status, 201, "{c:?}");
+    let cid = c.json["id"].as_str().unwrap().to_owned();
+    let opens = c.json["look_editable_at"].as_str().expect("locked right after creation").to_owned();
+    let at = chrono::DateTime::parse_from_rfc3339(&opens).unwrap().with_timezone(&chrono::Utc);
+    let ahead = at - chrono::Utc::now();
+    assert!(ahead > chrono::Duration::hours(167) && ahead <= chrono::Duration::hours(168), "{opens}");
+    // Every viewer sees when it opens.
+    assert_eq!(app.get(&format!("/v1/crews/{cid}"), &token(&x)).await.json["look_editable_at"], opens.as_str());
+    // Name, tag and emblem are refused with the time; nothing changes.
+    for body in [json!({ "name": "Palm Shadows" }), json!({ "tag": "PSH" }), json!({ "emblem": { "v": 1, "background": { "shape": 1, "color": "#000000" } } })] {
+        let r = app.patch(&format!("/v1/crews/{cid}"), &token(&l), body).await;
+        assert_eq!((r.status, r.error(), r.json["retry_at"].as_str()), (429, "crew_look_locked", Some(opens.as_str())), "{r:?}");
+        assert!(r.header("retry-after").and_then(|v| v.parse::<u64>().ok()).is_some_and(|s| s > 3600), "{r:?}");
+    }
+    let page = app.get(&format!("/v1/crews/{cid}"), &token(&l)).await.json;
+    assert_eq!((page["name"].as_str(), page["tag"].as_str()), (Some("Palm Shades"), Some("PS")));
+    // Motto and join mode stay free; the look sent unchanged is no change.
+    let r = app.patch(&format!("/v1/crews/{cid}"), &token(&l), json!({ "motto": "Shade first", "join_mode": "open", "name": "Palm Shades", "tag": "ps", "emblem": page["emblem"] })).await;
+    assert_eq!((r.status, r.json["motto"].as_str(), r.json["join_mode"].as_str()), (200, Some("Shade first"), Some("open")), "{r:?}");
+    assert_eq!(r.json["look_editable_at"], opens.as_str(), "the lock did not move");
+    // After the lock: one request with name and emblem is one change.
+    sqlx::query("UPDATE crews SET created_at = now() - interval '169 hours'").execute(&app.db.pool).await.unwrap();
+    assert!(app.get(&format!("/v1/crews/{cid}"), &token(&l)).await.json["look_editable_at"].is_null(), "open after the time");
+    let emblem = json!({ "v": 1, "background": { "shape": 4, "color": "#204060" }, "layers": [], "text": { "value": "PS", "color": "#FFFFFF", "font": 1 } });
+    let r = app.patch(&format!("/v1/crews/{cid}"), &token(&l), json!({ "name": "Palm Shadows", "emblem": emblem })).await;
+    assert_eq!((r.status, r.json["name"].as_str(), r.json["emblem"]["background"]["shape"].as_i64()), (200, Some("Palm Shadows"), Some(4)), "{r:?}");
+    let next = r.json["look_editable_at"].as_str().expect("locked again").to_owned();
+    let changed: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT look_changed_at FROM crews").fetch_one(&app.db.pool).await.unwrap();
+    assert!((chrono::Utc::now() - changed) < chrono::Duration::minutes(1));
+    let r = app.patch(&format!("/v1/crews/{cid}"), &token(&l), json!({ "tag": "PSH" })).await;
+    assert_eq!((r.error(), r.json["retry_at"].as_str()), ("crew_look_locked", Some(next.as_str())));
+    // The time of the last change counts, not the creation.
+    sqlx::query("UPDATE crews SET look_changed_at = now() - interval '169 hours'").execute(&app.db.pool).await.unwrap();
+    assert_eq!(app.patch(&format!("/v1/crews/{cid}"), &token(&l), json!({ "tag": "PSH" })).await.json["tag"], "PSH");
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn crew_look_lock_can_be_off() {
+    let Some(app) = App::start(|c| c.crew_look_cooldown_hours = 0).await else { return };
+    let (l, _) = app.signup("look9", "Looklead9").await;
+    let c = app.post("/v1/crews", Some(&token(&l)), json!({ "name": "Free Looks", "tag": "FL" })).await;
+    assert_eq!(c.status, 201, "{c:?}");
+    assert!(c.json["look_editable_at"].is_null());
+    let cid = c.json["id"].as_str().unwrap().to_owned();
+    assert_eq!(app.patch(&format!("/v1/crews/{cid}"), &token(&l), json!({ "name": "Freer Looks" })).await.status, 200);
+    let r = app.patch(&format!("/v1/crews/{cid}"), &token(&l), json!({ "tag": "FRL" })).await;
+    assert_eq!((r.status, r.json["tag"].as_str()), (200, Some("FRL")));
+    assert!(r.json["look_editable_at"].is_null());
+    app.stop().await;
+}

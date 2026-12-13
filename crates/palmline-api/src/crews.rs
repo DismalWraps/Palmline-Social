@@ -8,6 +8,12 @@
 //! - **Emblem:** JSON in the built-in editor's format ([`Emblem`]): a
 //!   background shape and colour, up to 8 shape layers and the tag text.
 //!   Only stored and checked here; drawn by the launchers. No uploads.
+//! - **Look lock:** name, tag and emblem stay as they are for
+//!   `CREW_LOOK_COOLDOWN_HOURS` (default 7 days) after the crew is made and
+//!   after each change; one request changing several of them is one change.
+//!   A change in that time is refused with `crew_look_locked` and
+//!   `retry_at`; the card's `look_editable_at` says when it opens (null:
+//!   now). Motto and join mode stay free.
 //! - **Roles:** one leader, officers, members. The leader changes
 //!   everything and hands leadership over (with `confirm`); officers
 //!   invite, change the motto, delete messages, mute and kick members.
@@ -253,9 +259,17 @@ async fn need_rank(conn: &mut PgConnection, crew: i64, account: i64, at_least: u
     Ok(r)
 }
 
-/// The crew's card.
-pub async fn crew_card(conn: &mut PgConnection, crew: i64) -> ApiResult<Value> {
-    let r = sqlx::query("SELECT public_id, name, tag, motto, emblem, join_mode, member_count, created_at FROM crews WHERE id = $1").bind(crew).fetch_one(conn).await?;
+/// When the crew's look may change again, if that is still ahead (SQL;
+/// `$2` is the lock in hours).
+const LOOK_OPENS: &str = "CASE WHEN $2 > 0 AND COALESCE(look_changed_at, created_at) + make_interval(hours => $2) > now() THEN COALESCE(look_changed_at, created_at) + make_interval(hours => $2) END";
+
+/// The crew's card; `look_hours` is the look lock (`CREW_LOOK_COOLDOWN_HOURS`).
+pub async fn crew_card(conn: &mut PgConnection, crew: i64, look_hours: i32) -> ApiResult<Value> {
+    let r = sqlx::query(&format!("SELECT public_id, name, tag, motto, emblem, join_mode, member_count, created_at, {LOOK_OPENS} AS look_editable_at FROM crews WHERE id = $1"))
+        .bind(crew)
+        .bind(look_hours)
+        .fetch_one(conn)
+        .await?;
     Ok(json!({
         "id": crew_id_text(r.get("public_id")),
         "name": r.get::<String, _>("name"),
@@ -265,6 +279,7 @@ pub async fn crew_card(conn: &mut PgConnection, crew: i64) -> ApiResult<Value> {
         "join_mode": r.get::<String, _>("join_mode"),
         "member_count": r.get::<i32, _>("member_count"),
         "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+        "look_editable_at": r.get::<Option<DateTime<Utc>>, _>("look_editable_at"),
     }))
 }
 
@@ -384,7 +399,7 @@ pub async fn create(State(s): State<AppState>, auth: Auth, Body(b): Body<CreateI
     sqlx::query("INSERT INTO crew_members (crew_id, account_id, role) VALUES ($1, $2, 'leader')").bind(crew).bind(auth.account).execute(&mut *tx).await?;
     sqlx::query("UPDATE accounts SET active_crew_id = $1 WHERE id = $2 AND active_crew_id IS NULL").bind(crew).bind(auth.account).execute(&mut *tx).await?;
     security_event(&mut tx, auth.account, "crew_created", json!({ "crew": name, "tag": tag })).await?;
-    let out = crew_card(&mut tx, crew).await?;
+    let out = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(out)))
 }
@@ -398,7 +413,7 @@ type MutedUntil = Option<DateTime<Utc>>;
 pub async fn get(State(s): State<AppState>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let mut conn = s.pool.acquire().await?;
     let crew = crew_row(&mut conn, &id).await?;
-    let mut out = crew_card(&mut conn, crew).await?;
+    let mut out = crew_card(&mut conn, crew, s.config.crew_look_cooldown_hours).await?;
     let rows: Vec<MemberRow> =
         sqlx::query_as("SELECT account_id, role, joined_at, chat_muted_until FROM crew_members WHERE crew_id = $1 ORDER BY (role = 'leader') DESC, (role = 'officer') DESC, joined_at")
             .bind(crew)
@@ -442,7 +457,7 @@ pub async fn search(State(s): State<AppState>, auth: Auth, Query(q): Query<Searc
         .await?;
     let mut out = Vec::new();
     for c in rows {
-        out.push(crew_card(&mut conn, c).await?);
+        out.push(crew_card(&mut conn, c, s.config.crew_look_cooldown_hours).await?);
     }
     Ok(Json(json!({ "crews": out })))
 }
@@ -454,7 +469,7 @@ pub async fn mine(State(s): State<AppState>, auth: Auth) -> ApiResult<Json<Value
     let rows: Vec<(i64, String)> = sqlx::query_as("SELECT crew_id, role FROM crew_members WHERE account_id = $1 ORDER BY joined_at").bind(auth.account).fetch_all(&mut *conn).await?;
     let mut crews = Vec::new();
     for (c, role) in rows {
-        let mut v = crew_card(&mut conn, c).await?;
+        let mut v = crew_card(&mut conn, c, s.config.crew_look_cooldown_hours).await?;
         v["my_role"] = json!(role);
         v["active"] = json!(active == Some(c));
         crews.push(v);
@@ -470,7 +485,7 @@ pub async fn mine(State(s): State<AppState>, auth: Auth) -> ApiResult<Json<Value
     .fetch_all(&mut *conn)
     .await?
     {
-        let v = json!({ "id": id.to_string(), "crew": crew_card(&mut conn, crew).await?, "by": card(&mut conn, by).await?, "expires_at": exp });
+        let v = json!({ "id": id.to_string(), "crew": crew_card(&mut conn, crew, s.config.crew_look_cooldown_hours).await?, "by": card(&mut conn, by).await?, "expires_at": exp });
         if by == to {
             requests.push(v);
         } else {
@@ -496,6 +511,8 @@ pub struct PatchIn {
 }
 
 /// `PATCH /crews/{id}`: the leader changes anything, officers the motto.
+/// Name, tag and emblem only while the look is not locked; fields sent
+/// unchanged do not count as a change.
 pub async fn patch(State(s): State<AppState>, auth: Auth, Path(id): Path<String>, Body(b): Body<PatchIn>) -> ApiResult<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     social_ok(&mut tx, auth.account).await?;
@@ -505,15 +522,36 @@ pub async fn patch(State(s): State<AppState>, auth: Auth, Path(id): Path<String>
     if leader_only && role != "leader" {
         return Err(ApiError::forbidden("not_allowed", "officers may change the motto only"));
     }
-    if let Some(n) = &b.name {
-        let (name, key) = crew_name(n)?;
-        s.words.check_name(&name)?;
-        sqlx::query("UPDATE crews SET name = $2, name_key = $3 WHERE id = $1").bind(crew).bind(&name).bind(&key).execute(&mut *tx).await.map_err(unique)?;
+    let look = sqlx::query(&format!("SELECT name, tag, emblem, {LOOK_OPENS} AS opens FROM crews WHERE id = $1 FOR UPDATE"))
+        .bind(crew)
+        .bind(s.config.crew_look_cooldown_hours)
+        .fetch_one(&mut *tx)
+        .await?;
+    let name = match &b.name {
+        Some(n) => Some(crew_name(n)?).filter(|(name, _)| *name != look.get::<String, _>("name")),
+        None => None,
+    };
+    let tag = match &b.tag {
+        Some(t) => Some(crew_tag(t)?).filter(|tag| *tag != look.get::<String, _>("tag")),
+        None => None,
+    };
+    let emblem = match &b.emblem {
+        Some(e) => Some(serde_json::to_value(Emblem::parse(e)?).map_err(ApiError::internal)?).filter(|e| *e != look.get::<Value, _>("emblem")),
+        None => None,
+    };
+    if name.is_some() || tag.is_some() || emblem.is_some() {
+        if let Some(at) = look.get::<Option<DateTime<Utc>>, _>("opens") {
+            return Err(ApiError::locked_until("crew_look_locked", format!("the crew's name, tag and emblem can be changed again from {}", at.format("%Y-%m-%d %H:%M UTC")), at));
+        }
+        sqlx::query("UPDATE crews SET look_changed_at = now() WHERE id = $1").bind(crew).execute(&mut *tx).await?;
     }
-    if let Some(t) = &b.tag {
-        let tag = crew_tag(t)?;
-        s.words.check_name(&tag)?;
-        sqlx::query("UPDATE crews SET tag = $2 WHERE id = $1").bind(crew).bind(&tag).execute(&mut *tx).await.map_err(unique)?;
+    if let Some((name, key)) = &name {
+        s.words.check_name(name)?;
+        sqlx::query("UPDATE crews SET name = $2, name_key = $3 WHERE id = $1").bind(crew).bind(name).bind(key).execute(&mut *tx).await.map_err(unique)?;
+    }
+    if let Some(tag) = &tag {
+        s.words.check_name(tag)?;
+        sqlx::query("UPDATE crews SET tag = $2 WHERE id = $1").bind(crew).bind(tag).execute(&mut *tx).await.map_err(unique)?;
     }
     if let Some(m) = &b.motto {
         let m = motto(m)?;
@@ -522,14 +560,13 @@ pub async fn patch(State(s): State<AppState>, auth: Auth, Path(id): Path<String>
         }
         sqlx::query("UPDATE crews SET motto = $2 WHERE id = $1").bind(crew).bind(&m).execute(&mut *tx).await?;
     }
-    if let Some(e) = &b.emblem {
-        let e = Emblem::parse(e)?;
-        sqlx::query("UPDATE crews SET emblem = $2 WHERE id = $1").bind(crew).bind(serde_json::to_value(&e).map_err(ApiError::internal)?).execute(&mut *tx).await?;
+    if let Some(e) = &emblem {
+        sqlx::query("UPDATE crews SET emblem = $2 WHERE id = $1").bind(crew).bind(e).execute(&mut *tx).await?;
     }
     if let Some(m) = &b.join_mode {
         sqlx::query("UPDATE crews SET join_mode = $2 WHERE id = $1").bind(crew).bind(join_mode(m)?).execute(&mut *tx).await?;
     }
-    let out = crew_card(&mut tx, crew).await?;
+    let out = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?;
     tx.commit().await?;
     tell(&s, crew, &[], json!({ "crew": out["id"], "what": "changed", "card": out })).await?;
     Ok(Json(out))
@@ -541,7 +578,7 @@ pub async fn delete(State(s): State<AppState>, auth: Auth, Path(id): Path<String
     let crew = crew_row(&mut tx, &id).await?;
     need_rank(&mut tx, crew, auth.account, 3).await?;
     let members = members_of(&mut tx, crew).await?;
-    let shown = crew_card(&mut tx, crew).await?["id"].clone();
+    let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?["id"].clone();
     sqlx::query("DELETE FROM crews WHERE id = $1").bind(crew).execute(&mut *tx).await?;
     tx.commit().await?;
     for a in members {
@@ -578,7 +615,7 @@ pub async fn invite(State(s): State<AppState>, auth: Auth, Path(id): Path<String
     if asked.is_some() {
         add_member(&mut tx, crew, target).await?;
         let c = card(&mut tx, target).await?;
-        let shown = crew_card(&mut tx, crew).await?;
+        let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?;
         tx.commit().await?;
         tell(&s, crew, &[], json!({ "crew": shown["id"], "what": "joined", "member": c })).await?;
         return Ok((StatusCode::OK, Json(json!({ "state": "joined", "crew": shown }))));
@@ -593,7 +630,7 @@ pub async fn invite(State(s): State<AppState>, auth: Auth, Path(id): Path<String
     .bind(INVITE_DAYS)
     .fetch_one(&mut *tx)
     .await?;
-    let v = json!({ "id": inv.to_string(), "kind": "invite", "crew": crew_card(&mut tx, crew).await?, "by": card(&mut tx, auth.account).await? });
+    let v = json!({ "id": inv.to_string(), "kind": "invite", "crew": crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?, "by": card(&mut tx, auth.account).await? });
     tx.commit().await?;
     s.streams.push(target, "crew_invite", v.clone());
     Ok((StatusCode::CREATED, Json(v)))
@@ -617,7 +654,7 @@ pub async fn request(State(s): State<AppState>, auth: Auth, Path(id): Path<Strin
     if mode == "open" || invited {
         add_member(&mut tx, crew, auth.account).await?;
         let c = card(&mut tx, auth.account).await?;
-        let shown = crew_card(&mut tx, crew).await?;
+        let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?;
         tx.commit().await?;
         tell(&s, crew, &[], json!({ "crew": shown["id"], "what": "joined", "member": c })).await?;
         return Ok((StatusCode::OK, Json(json!({ "state": "joined", "crew": shown }))));
@@ -634,7 +671,7 @@ pub async fn request(State(s): State<AppState>, auth: Auth, Path(id): Path<Strin
     .bind(INVITE_DAYS)
     .fetch_one(&mut *tx)
     .await?;
-    let v = json!({ "id": inv.to_string(), "kind": "request", "crew": crew_card(&mut tx, crew).await?, "by": card(&mut tx, auth.account).await? });
+    let v = json!({ "id": inv.to_string(), "kind": "request", "crew": crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?, "by": card(&mut tx, auth.account).await? });
     let officers: Vec<i64> = sqlx::query_scalar("SELECT account_id FROM crew_members WHERE crew_id = $1 AND role IN ('leader', 'officer')").bind(crew).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let mut conn = s.pool.acquire().await?;
@@ -671,7 +708,7 @@ pub async fn accept(State(s): State<AppState>, auth: Auth, Path(id): Path<String
     }
     add_member(&mut tx, crew, to).await?;
     let c = card(&mut tx, to).await?;
-    let shown = crew_card(&mut tx, crew).await?;
+    let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?;
     tx.commit().await?;
     tell(&s, crew, &[], json!({ "crew": shown["id"], "what": "joined", "member": c })).await?;
     Ok(Json(json!({ "state": "joined", "crew": shown })))
@@ -733,7 +770,7 @@ pub async fn set_role(State(s): State<AppState>, auth: Auth, Path((id, acc)): Pa
         _ => return Err(ApiError::bad("bad_role", "role must be leader, officer or member")),
     }
     let c = card(&mut tx, target).await?;
-    let shown = crew_card(&mut tx, crew).await?["id"].clone();
+    let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?["id"].clone();
     tx.commit().await?;
     tell(&s, crew, &[], json!({ "crew": shown, "what": "role", "member": c, "from": current, "role": b.role })).await?;
     Ok(Json(json!({ "member": c, "role": b.role })))
@@ -748,7 +785,7 @@ pub async fn remove_member(State(s): State<AppState>, auth: Auth, Path((id, acc)
     let mine = member_role(&mut tx, crew, auth.account).await?;
     let target = member_row(&mut tx, &acc).await?;
     let theirs = role_of(&mut tx, crew, target).await?.ok_or_else(|| ApiError::not_found("no such member"))?;
-    let shown = crew_card(&mut tx, crew).await?["id"].clone();
+    let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?["id"].clone();
     let c = card(&mut tx, target).await?;
     if target == auth.account {
         if mine == "leader" {
@@ -797,7 +834,7 @@ pub async fn set_active(State(s): State<AppState>, auth: Auth, Body(b): Body<Act
     drop(conn);
     presence::changed(&s, auth.account).await?;
     let mut conn = s.pool.acquire().await?;
-    Ok(Json(json!({ "active_crew": match crew { Some(c) => crew_card(&mut conn, c).await?, None => Value::Null } })))
+    Ok(Json(json!({ "active_crew": match crew { Some(c) => crew_card(&mut conn, c, s.config.crew_look_cooldown_hours).await?, None => Value::Null } })))
 }
 
 #[derive(Deserialize)]
@@ -828,7 +865,7 @@ pub async fn mute(State(s): State<AppState>, auth: Auth, Path((id, acc)): Path<(
     .fetch_one(&mut *tx)
     .await?;
     let c = card(&mut tx, target).await?;
-    let shown = crew_card(&mut tx, crew).await?["id"].clone();
+    let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?["id"].clone();
     tx.commit().await?;
     tell(&s, crew, &[], json!({ "crew": shown, "what": "muted", "member": c, "until": until })).await?;
     Ok(Json(json!({ "member": c, "muted_until": until })))
@@ -876,7 +913,7 @@ pub async fn messages(State(s): State<AppState>, auth: Auth, Path(id): Path<Stri
     let mut conn = s.pool.acquire().await?;
     let crew = crew_row(&mut conn, &id).await?;
     member_role(&mut conn, crew, auth.account).await?;
-    let shown = crew_card(&mut conn, crew).await?["id"].clone();
+    let shown = crew_card(&mut conn, crew, s.config.crew_look_cooldown_hours).await?["id"].clone();
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT m.id FROM crew_messages m WHERE m.crew_id = $1 AND ($2::bigint IS NULL OR m.id < $2)
            AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = $3 AND b.blocked_id = m.author_id)
@@ -921,7 +958,7 @@ pub async fn post_message(State(s): State<AppState>, auth: Auth, Path(id): Path<
         return Err(ApiError::forbidden("muted", format!("you are muted in chat until {}", u.format("%Y-%m-%d %H:%M UTC"))));
     }
     let mid: i64 = sqlx::query_scalar("INSERT INTO crew_messages (crew_id, author_id, body) VALUES ($1, $2, $3) RETURNING id").bind(crew).bind(auth.account).bind(&body).fetch_one(&mut *tx).await?;
-    let shown = crew_card(&mut tx, crew).await?["id"].clone();
+    let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?["id"].clone();
     let msg = message_json(&mut tx, &shown, mid).await?;
     // Members who blocked the author do not get it.
     let to: Vec<i64> = sqlx::query_scalar(
@@ -954,7 +991,7 @@ pub async fn delete_message(State(s): State<AppState>, auth: Auth, Path((id, mid
         return Err(ApiError::forbidden("not_allowed", "only the author, officers and the leader delete messages"));
     }
     sqlx::query("UPDATE crew_messages SET body = NULL, deleted_at = now(), deleted_by = $2 WHERE id = $1").bind(mid).bind(auth.account).execute(&mut *tx).await?;
-    let shown = crew_card(&mut tx, crew).await?["id"].clone();
+    let shown = crew_card(&mut tx, crew, s.config.crew_look_cooldown_hours).await?["id"].clone();
     let to = members_of(&mut tx, crew).await?;
     tx.commit().await?;
     for a in to {

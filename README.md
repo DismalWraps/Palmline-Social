@@ -166,6 +166,12 @@ save uploads up to 4 MiB as raw bytes); errors are
   at most 5 crews per player, one of them active (its tag goes into
   tickets). Chat: at most 500 characters, history for 90 days, deletion by
   the writer or officers, mutes, reports, rate limits.
+- **Crew look lock:** name, tag and emblem stay as they are for 7 days
+  after a crew is made and after each change (several of them in one
+  request count as one change); a change in that time is refused with
+  `crew_look_locked` and `retry_at`, and the crew card's
+  `look_editable_at` says when it opens. Motto and join mode stay free.
+  Set by `CREW_LOOK_COOLDOWN_HOURS` (default 168, 0 turns it off).
 - **Word filter:** empty unless `BLOCKED_WORDS_FILE` names a list; a
   starter list is in `config/blocked-words.starter.txt` (in the image at
   `/etc/palmline/blocked-words.starter.txt`). Chat words are masked, names

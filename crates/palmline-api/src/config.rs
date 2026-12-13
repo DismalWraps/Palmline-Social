@@ -30,6 +30,7 @@
 //! | `BLOCKED_WORDS_FILE` | the word filter's list (one word per line) | none: empty |
 //! | `CREW_MIN_ACCOUNT_HOURS` | how old an account must be to make a crew | 24 |
 //! | `CREWS_PER_WEEK` | crews one account may make in 7 days | 1 |
+//! | `CREW_LOOK_COOLDOWN_HOURS` | hours a crew's name, tag and emblem stay locked after it is made and after each change (0: no lock) | 168 |
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -83,6 +84,8 @@ pub struct Config {
     pub words: crate::words::WordFilter,
     pub crew_min_account_hours: i32,
     pub crews_per_week: i64,
+    /// Hours a crew's look stays locked after creation and each change.
+    pub crew_look_cooldown_hours: i32,
 }
 
 impl std::fmt::Debug for Config {
@@ -193,6 +196,7 @@ impl Config {
             words: crate::words::WordFilter::from_file(var("BLOCKED_WORDS_FILE").as_deref())?,
             crew_min_account_hours: number("CREW_MIN_ACCOUNT_HOURS", 24)? as i32,
             crews_per_week: number("CREWS_PER_WEEK", 1)?,
+            crew_look_cooldown_hours: i32::try_from(number("CREW_LOOK_COOLDOWN_HOURS", 168)?).ok().filter(|h| *h >= 0).ok_or("CREW_LOOK_COOLDOWN_HOURS must be 0 or more")?,
         })
     }
 
@@ -220,6 +224,7 @@ impl Config {
             words: crate::words::WordFilter::default(),
             crew_min_account_hours: 0,
             crews_per_week: 100,
+            crew_look_cooldown_hours: 168,
         }
     }
 }
