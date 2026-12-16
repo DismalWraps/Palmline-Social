@@ -114,6 +114,7 @@ save uploads up to 4 MiB as raw bytes); errors are
 | Friends | `GET /v1/friends`, `POST /v1/friends/requests`, `DELETE /v1/friends/requests/{id}`, `POST …/{id}/accept`, `POST …/{id}/decline`, `DELETE /v1/friends/{id}` |
 | Blocks, reports | `GET /v1/blocks`, `PUT`/`DELETE /v1/blocks/{id}`, `POST /v1/reports` |
 | Crews | `POST`/`GET /v1/crews`, `GET`/`PATCH`/`DELETE /v1/crews/{id}`, `POST /v1/crews/{id}/invites`, `POST /v1/crews/{id}/requests`, `POST /v1/crews/invites/{id}/accept`, `…/decline`, `PUT`/`DELETE /v1/crews/{id}/members/{player}`, `POST …/members/{player}/mute`, `GET`/`POST /v1/crews/{id}/messages`, `DELETE /v1/crews/{id}/messages/{mid}`, `GET /v1/me/crews`, `PUT /v1/me/active-crew` |
+| Log reports | `POST /v1/log-reports` (no account), `DELETE /v1/log-reports/{id}` (with its delete token); the project's view `GET /admin/log-reports`, `GET`/`DELETE /admin/log-reports/{id}` (see **Log reports**) |
 | Sync | `GET`/`PUT /v1/me/sync`; `GET`/`PUT`/`DELETE /v1/sync/settings`, `GET /v1/sync/settings/history/{scope}/{key}`; `GET`/`DELETE /v1/sync/saves`, `PUT`/`DELETE /v1/sync/saves/{profile}/{slot}`, `GET /v1/sync/saves/{profile}/{slot}/{version}`; `GET /v1/sync/achievements`, `PUT`/`DELETE /v1/sync/achievements/story` |
 
 - **Accounts need no email.** A login ID, a password (argon2id with a
@@ -189,6 +190,74 @@ save uploads up to 4 MiB as raw bytes); errors are
   waits 14 days (signing in cancels it); jobs drop crew chat after 90 days,
   ended sessions after 30, security events after 90.
 
+## Log reports
+
+A launcher sends the logs of a session here only when its player said yes
+to it (asked once in the launcher, off by default, changed under Settings →
+Logs); it is independent of Social and needs no account. The launcher packs
+the logs into a zip first and replaces the user's folder and name, the
+computer's name, the game's folder and IP addresses in every file.
+
+- **Upload:** `POST /v1/log-reports`, the zip as the raw body
+  (`Content-Type: application/zip`), with optional headers `X-Report-Number`
+  (the number the launcher shows its player, e.g. `PL-7F3A9C`),
+  `X-Launcher-Version`, `X-Runtime-Build`, `X-Card`, `X-Exit-Code`,
+  `X-Session-Secs` (printable ASCII, trimmed and cut to 16 to 96 signs).
+  Answer 201: `{ "id": "LR-…", "delete_token": "<64 hex>", "expires_at": … }`.
+- **Checks** before anything is kept: at most 1 MiB (`413 too_large`); a
+  valid zip (`bad_zip`: no zip64, no parts, no encryption, stored or
+  deflated only, each entry unpacked and checked against its size and CRC);
+  at most 64 entries (`too_many_files`); names that are relative paths of
+  plain signs ending in `.log`, `.txt`, `.json`, `.ini`, `.out` or `.err`,
+  or `MANIFEST` (`bad_entry`: no `..`, no absolute paths, no other files);
+  all entries together at most 32 MiB unpacked: unpacking stops there, so a
+  zip bomb ends as `zip_too_big`.
+- **Rate limit:** `LOG_REPORTS_PER_HOUR` (6) uploads per source address an
+  hour (`429 rate_limited` with `Retry-After`). The address is held in
+  memory for that only: it is not stored with the report, not written to
+  the database and not logged (the API logs no client address at all).
+- **Stored:** the zip encrypted (XChaCha20-Poly1305 under
+  `LOG_REPORTS_KEY`, bound to the report's id) as
+  `<LOG_REPORTS_DIR>/<id>.bin`, and a row in `log_reports`: id, report
+  number, time, launcher version, runtime build, card, exit code, session
+  length, sizes, file count and the SHA-256 of the delete token. Nothing
+  else, no account.
+- **Deletion:** `DELETE /v1/log-reports/{id}` with
+  `Authorization: Bearer <delete token>` (204; a wrong token or an unknown
+  id is 404). A background task deletes reports older than
+  `LOG_REPORTS_RETENTION_DAYS` (30), and files no row knows.
+- **The project's view:** with `LOG_REPORTS_ADMIN_TOKEN` set (at least 32
+  characters, from the environment or `LOG_REPORTS_ADMIN_TOKEN_FILE`;
+  never in the repository), `GET /admin/log-reports` lists the newest 500
+  (date, id, number, launcher version, build, card, exit code, sizes) as
+  JSON, `GET /admin/log-reports/{id}` downloads one zip and
+  `DELETE /admin/log-reports/{id}` removes one, each with
+  `Authorization: Bearer <admin token>`. Without the token these paths do
+  not exist (404). A player who asks for deletion by report number: find
+  the id by its `number` in the list and delete it.
+- **Off** without `LOG_REPORTS_DIR`: uploads get `503 log_reports_off`, and
+  `/v1/meta` says `"log_reports": false`.
+
+```sh
+curl -s -H "Authorization: Bearer $LOG_REPORTS_ADMIN_TOKEN" http://127.0.0.1:8080/admin/log-reports
+curl -s -H "Authorization: Bearer $LOG_REPORTS_ADMIN_TOKEN" -o report.zip http://127.0.0.1:8080/admin/log-reports/LR-…
+```
+
+In the compose stack the reports lie in `$PALMLINE_SOCIAL_DEV/log-reports`
+(mounted at `/data/log-reports`); `palmline-admin dev-secrets` writes a
+development `LOG_REPORTS_ADMIN_TOKEN` into `secrets/api.env` (an older
+`api.env` has none: add the line by hand, any 64 hex digits). On a server,
+the folder must be writable by the API's user (uid 10001 in the image);
+keep it out of backups that are kept longer than 30 days.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `LOG_REPORTS_DIR` | the folder of the encrypted reports; unset: log reports are off | off |
+| `LOG_REPORTS_ADMIN_TOKEN` / `LOG_REPORTS_ADMIN_TOKEN_FILE` | the admin view's token (at least 32 characters) | none: no admin view |
+| `LOG_REPORTS_KEY` | 64 hex digits: the at-rest key | derived from `PASSWORD_PEPPER` |
+| `LOG_REPORTS_RETENTION_DAYS` | days a report is kept | 30 |
+| `LOG_REPORTS_PER_HOUR` | uploads per address an hour (0: no limit) | 6 |
+
 ## Admin
 
 `palmline-admin` runs where the database is reachable (`DATABASE_URL`):
@@ -241,8 +310,9 @@ there: in the other lobbies the host may allow mods.
   and bound addresses; the session logic adds its message limits.
 - Development keys are made at run time into a folder you choose; never
   commit them (`*.secret` and `.env` are ignored).
-- No table stores an IP address. The API keeps client addresses in memory
-  for its rate limits only; the hub keeps them in memory to reach the games.
+- No table stores an IP address (log reports included). The API keeps
+  client addresses in memory for its rate limits only; the hub keeps them in
+  memory to reach the games.
 
 ## Licence
 

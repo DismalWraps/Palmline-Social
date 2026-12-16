@@ -20,6 +20,8 @@
 //! - [`sync`]: settings and save sync, achievements (opt-in each).
 //! - [`words`]: the word filter for chat and names.
 //! - [`hubs`]: the internal channel the hubs report on.
+//! - [`logreports`]: log reports the launchers send by the player's choice,
+//!   their checks, retention and the project's admin view.
 //! - [`admin`]: the admin command line (`palmline-admin`).
 //! - [`fake_discord`]: a stand-in for Discord's OAuth endpoints, for
 //!   development and tests only.
@@ -35,6 +37,7 @@ pub mod friends;
 pub mod hubs;
 pub mod ids;
 pub mod limits;
+pub mod logreports;
 pub mod names;
 pub mod passwords;
 pub mod pow;
@@ -157,6 +160,7 @@ async fn meta(State(s): State<AppState>) -> Json<serde_json::Value> {
         "register_pow_bits": s.pow.bits,
         "max_players": palmline_social_proto::MAX_HUB_PLAYERS,
         "avatar_presets": profile::AVATAR_PRESETS,
+        "log_reports": s.config.log_reports.dir.is_some(),
         "terms_url": null,
         "privacy_url": null,
     }))
@@ -226,6 +230,9 @@ pub fn router(state: AppState) -> Router {
         .route("/blocks", get(friends::blocks))
         .route("/blocks/{id}", put(friends::block).delete(friends::unblock))
         .route("/reports", post(friends::report))
+        // (A zip of up to logreports::MAX_ZIP; a larger body is refused as too_large by the handler.)
+        .route("/log-reports", post(logreports::upload).layer(DefaultBodyLimit::max(logreports::MAX_ZIP + 1)))
+        .route("/log-reports/{id}", delete(logreports::delete_own))
         .route("/crews", post(crews::create).get(crews::search))
         .route("/crews/{id}", get(crews::get).patch(crews::patch).delete(crews::delete))
         .route("/crews/{id}/invites", post(crews::invite))
@@ -250,6 +257,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/v1", v1)
+        .route("/admin/log-reports", get(logreports::admin_list))
+        .route("/admin/log-reports/{id}", get(logreports::admin_download).delete(logreports::admin_delete))
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(state.clone(), limits::layer))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -310,6 +319,9 @@ pub async fn start(mut config: Config, pool: PgPool) -> Result<Running, String> 
     if config.public_base_url.ends_with(":0") {
         config.public_base_url = format!("http://{public_addr}");
     }
+    if let Some(dir) = &config.log_reports.dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("LOG_REPORTS_DIR {}: {e}", dir.display()))?;
+    }
     let state = AppState::new(config, pool);
     let app = router(state.clone());
     let mut tasks = Vec::new();
@@ -330,5 +342,7 @@ pub async fn start(mut config: Config, pool: PgPool) -> Result<Running, String> 
     tasks.push(tokio::spawn(async move { hubs::admin_listener(s).await }));
     let s = state.clone();
     tasks.push(tokio::spawn(async move { presence::expire_loop(s).await }));
+    let s = state.clone();
+    tasks.push(tokio::spawn(async move { logreports::retention_loop(s).await }));
     Ok(Running { public: public_addr, internal: internal_addr, state, tasks })
 }

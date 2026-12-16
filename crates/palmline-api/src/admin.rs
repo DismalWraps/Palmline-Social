@@ -117,7 +117,8 @@ pub fn dev_secrets(dir: &Path, hub: &str, pg_port: u16) -> Result<(), String> {
         (
             "api.env",
             format!(
-                "# Development secrets of the API (secret: never commit).\nDATABASE_URL=postgres://palmline:{pw}@db:5432/palmline\nACCESS_TOKEN_KEY={}\nPASSWORD_PEPPER={}\nHUB_LINK_KEY_FILE=/secrets/hub-link.secret\nISSUER_KEY_FILE=/secrets/issuer.secret\nDISCORD_CLIENT_ID=fake-client\nDISCORD_CLIENT_SECRET={client_secret}\nSAVE_KEY={}\n",
+                "# Development secrets of the API (secret: never commit).\nDATABASE_URL=postgres://palmline:{pw}@db:5432/palmline\nACCESS_TOKEN_KEY={}\nPASSWORD_PEPPER={}\nHUB_LINK_KEY_FILE=/secrets/hub-link.secret\nISSUER_KEY_FILE=/secrets/issuer.secret\nDISCORD_CLIENT_ID=fake-client\nDISCORD_CLIENT_SECRET={client_secret}\nSAVE_KEY={}\nLOG_REPORTS_ADMIN_TOKEN={}\n",
+                r(),
                 r(),
                 r(),
                 r()

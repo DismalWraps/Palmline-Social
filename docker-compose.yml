@@ -7,7 +7,8 @@
 #
 # Everything this stack writes lives in PALMLINE_SOCIAL_DEV, a folder you
 # choose outside the repository: secrets/ (made by `palmline-admin
-# dev-secrets`) and pg/ (the database). See README.md.
+# dev-secrets`), pg/ (the database) and log-reports/ (the log reports,
+# encrypted). See README.md.
 # PALMLINE_LARP_RT points at a larp-rt checkout (default: deps/larp-rt).
 
 name: palmline-social
@@ -47,8 +48,10 @@ services:
       DISCORD_CDN_BASE: http://fake-discord:8090
       DISCORD_ALLOW_HTTP: "1"
       RUST_LOG: info
+      LOG_REPORTS_DIR: /data/log-reports
     volumes:
       - ${PALMLINE_SOCIAL_DEV}/secrets:/secrets:ro
+      - ${PALMLINE_SOCIAL_DEV}/log-reports:/data/log-reports
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

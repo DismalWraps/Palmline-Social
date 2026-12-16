@@ -41,6 +41,8 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock", "s
 unicode-normalization = "0.1.26"
 # At-rest encryption of cloud saves: XChaCha20-Poly1305 (RustCrypto, MIT OR Apache-2.0, taken under MIT).
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+# Unpacking the zips of log reports to check them, with a cap (MIT OR Zlib OR Apache-2.0, taken under MIT).
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
 palmline-hub.workspace = true

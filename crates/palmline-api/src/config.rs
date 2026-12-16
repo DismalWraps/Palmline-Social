@@ -31,6 +31,11 @@
 //! | `CREW_MIN_ACCOUNT_HOURS` | how old an account must be to make a crew | 24 |
 //! | `CREWS_PER_WEEK` | crews one account may make in 7 days | 1 |
 //! | `CREW_LOOK_COOLDOWN_HOURS` | hours a crew's name, tag and emblem stay locked after it is made and after each change (0: no lock) | 168 |
+//! | `LOG_REPORTS_DIR` | the folder the log reports are kept in (encrypted); unset: log reports are off | off |
+//! | `LOG_REPORTS_ADMIN_TOKEN` or `LOG_REPORTS_ADMIN_TOKEN_FILE` | at least 32 characters: the token of the admin view `/admin/log-reports`; unset: no admin view | none |
+//! | `LOG_REPORTS_KEY` | 64 hex digits: the key log reports are encrypted under at rest | derived from `PASSWORD_PEPPER` |
+//! | `LOG_REPORTS_RETENTION_DAYS` | days a log report is kept | 30 |
+//! | `LOG_REPORTS_PER_HOUR` | log reports one address may send an hour (0: no limit) | 6 |
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -86,6 +91,8 @@ pub struct Config {
     pub crews_per_week: i64,
     /// Hours a crew's look stays locked after creation and each change.
     pub crew_look_cooldown_hours: i32,
+    /// Log reports (`logreports`).
+    pub log_reports: crate::logreports::LogReportsConfig,
 }
 
 impl std::fmt::Debug for Config {
@@ -101,6 +108,8 @@ impl std::fmt::Debug for Config {
             .field("rate_limits", &self.rate_limits)
             .field("hash_cost", &self.hash_cost)
             .field("blocked_words", &self.words.len())
+            .field("log_reports", &self.log_reports.dir.is_some())
+            .field("log_reports_admin", &self.log_reports.admin_token.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -175,6 +184,24 @@ impl Config {
             None => crate::tokens::hmac256(&pepper, b"palmline save key v1"),
         };
         let number = |name: &str, default: i64| -> Result<i64, String> { var(name).map_or(Ok(default), |v| v.parse()).map_err(|_| format!("{name} must be a number")) };
+        let admin_token = match (var("LOG_REPORTS_ADMIN_TOKEN"), var("LOG_REPORTS_ADMIN_TOKEN_FILE")) {
+            (Some(t), _) => Some(t),
+            (None, Some(f)) => Some(std::fs::read_to_string(&f).map_err(|e| format!("LOG_REPORTS_ADMIN_TOKEN_FILE {f}: {e}"))?.trim().to_owned()),
+            (None, None) => None,
+        };
+        if admin_token.as_ref().is_some_and(|t| t.len() < 32) {
+            return Err("LOG_REPORTS_ADMIN_TOKEN must be at least 32 characters".into());
+        }
+        let log_reports = crate::logreports::LogReportsConfig {
+            dir: var("LOG_REPORTS_DIR").map(PathBuf::from),
+            admin_token,
+            retention_days: Some(number("LOG_REPORTS_RETENTION_DAYS", 30)?).filter(|d| (1..=3650).contains(d)).ok_or("LOG_REPORTS_RETENTION_DAYS must be 1 to 3650")?,
+            per_hour: u32::try_from(number("LOG_REPORTS_PER_HOUR", 6)?).map_err(|_| "LOG_REPORTS_PER_HOUR must be 0 or more")?,
+            key: match var("LOG_REPORTS_KEY") {
+                Some(k) => key32("LOG_REPORTS_KEY", &k)?,
+                None => crate::tokens::hmac256(&pepper, b"palmline log report key v1"),
+            },
+        };
         Ok(Config {
             database_url: need("DATABASE_URL")?,
             bind: addr("API_BIND", "127.0.0.1:8080")?,
@@ -197,6 +224,7 @@ impl Config {
             crew_min_account_hours: number("CREW_MIN_ACCOUNT_HOURS", 24)? as i32,
             crews_per_week: number("CREWS_PER_WEEK", 1)?,
             crew_look_cooldown_hours: i32::try_from(number("CREW_LOOK_COOLDOWN_HOURS", 168)?).ok().filter(|h| *h >= 0).ok_or("CREW_LOOK_COOLDOWN_HOURS must be 0 or more")?,
+            log_reports,
         })
     }
 
@@ -225,6 +253,13 @@ impl Config {
             crew_min_account_hours: 0,
             crews_per_week: 100,
             crew_look_cooldown_hours: 168,
+            log_reports: crate::logreports::LogReportsConfig {
+                dir: None,
+                admin_token: None,
+                retention_days: 30,
+                per_hour: 0,
+                key: palmline_social_proto::random32(),
+            },
         }
     }
 }
