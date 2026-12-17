@@ -11,6 +11,10 @@
 //! 3. The launcher polls: `waiting`, tokens, `needs_name` (a new player
 //!    picks a name with `finish`), `linked` or `failed`.
 //!
+//! The website runs the same steps (with `X-Palmline-Web: 1`, see
+//! [`crate::web`]): its tokens come from `poll` and `finish` with the
+//! refresh token as a cookie.
+//!
 //! Nothing listens on the player's PC. Outgoing HTTPS goes through the
 //! system's `curl` program (Windows 10+ and every Linux have it): the API
 //! links no TLS library, so no `ring`, no `aws-lc` and no young crypto
@@ -19,7 +23,7 @@
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,7 +35,7 @@ use crate::config::DiscordConfig;
 use crate::error::{ApiError, ApiResult, Body};
 use crate::limits::{ClientIp, per_hour, per_sec};
 use crate::tokens::{same, sha256};
-use crate::{AppState, Auth, MaybeAuth, ids, names};
+use crate::{AppState, Auth, MaybeAuth, ids, names, web};
 
 /// How long a browser login may take.
 pub const PENDING_SECS: i64 = 600;
@@ -286,7 +290,7 @@ pub async fn callback(State(s): State<AppState>, Query(q): Query<CallbackQuery>)
             StatusCode::OK,
             if link.is_some() { "Discord linked" } else { "Signed in" },
             &format!(
-                "Check that your launcher shows the same code:</p><p class=\"code\">{}</p><p>You can close this tab now.",
+                "Check that your launcher or the website shows the same code:</p><p class=\"code\">{}</p><p>You can close this tab now.",
                 escape_html(&confirm)
             ),
         ),
@@ -336,7 +340,7 @@ pub struct PollIn {
 }
 
 /// `POST /auth/discord/poll`
-pub async fn poll(State(s): State<AppState>, Body(b): Body<PollIn>) -> ApiResult<Json<Value>> {
+pub async fn poll(State(s): State<AppState>, headers: HeaderMap, Body(b): Body<PollIn>) -> ApiResult<Response> {
     if b.pending_id.len() > 64 {
         return Err(ApiError::not_found("no such login"));
     }
@@ -356,7 +360,7 @@ pub async fn poll(State(s): State<AppState>, Body(b): Body<PollIn>) -> ApiResult
     if !row.get::<bool, _>("live") {
         sqlx::query("DELETE FROM pending_logins WHERE id = $1").bind(&b.pending_id).execute(&mut *tx).await?;
         tx.commit().await?;
-        return Ok(Json(json!({ "state": "failed", "reason": "expired" })));
+        return Ok(Json(json!({ "state": "failed", "reason": "expired" })).into_response());
     }
     let out = match state.as_str() {
         "waiting" => json!({ "state": "waiting" }),
@@ -389,7 +393,7 @@ pub async fn poll(State(s): State<AppState>, Body(b): Body<PollIn>) -> ApiResult
         _ => json!({ "state": "failed", "reason": "finished" }),
     };
     tx.commit().await?;
-    Ok(Json(out))
+    web::deliver(&s, web::is_web(&headers), out)
 }
 
 #[derive(Deserialize)]
@@ -400,7 +404,7 @@ pub struct FinishIn {
 }
 
 /// `POST /auth/discord/finish`: a new player picks a name.
-pub async fn finish(State(s): State<AppState>, Body(b): Body<FinishIn>) -> ApiResult<Json<Value>> {
+pub async fn finish(State(s): State<AppState>, headers: HeaderMap, Body(b): Body<FinishIn>) -> ApiResult<Response> {
     let (name, key) = names::display_name(&b.display_name)?;
     s.words.check_name(&name)?;
     let mut tx = s.pool.begin().await?;
@@ -437,7 +441,7 @@ pub async fn finish(State(s): State<AppState>, Body(b): Body<FinishIn>) -> ApiRe
     tx.commit().await?;
     t["recovery_codes"] = json!(codes);
     t["recovery_codes_optional"] = json!(true);
-    Ok(Json(t))
+    web::deliver(&s, web::is_web(&headers), t)
 }
 
 /// `DELETE /me/discord`: refused when it is the only way in.

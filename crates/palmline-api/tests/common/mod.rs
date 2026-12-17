@@ -133,6 +133,17 @@ impl App {
         self.post("/v1/auth/login", None, json!({ "login_id": login, "password": password, "device_label": "Test PC" })).await
     }
 
+    /// A call as the website makes it: `X-Palmline-Web: 1`, and the refresh
+    /// cookie when one is given.
+    pub async fn web(&self, method: &str, path: &str, token: Option<&str>, cookie: Option<&str>, body: Option<Value>) -> Resp {
+        let cookie = cookie.map(|c| format!("palmline_refresh={c}"));
+        let mut headers = vec![("X-Palmline-Web", "1")];
+        if let Some(c) = &cookie {
+            headers.push(("Cookie", c));
+        }
+        http_with(method, &format!("{}{path}", self.base), token, &headers, body.map(|b| b.to_string().into_bytes()), "application/json").await
+    }
+
     /// The account row id of a public id.
     pub async fn account_id(&self, public: &str) -> i64 {
         let p = palmline_api::ids::parse_public_id(public).unwrap();
@@ -194,6 +205,22 @@ pub fn join_body() -> Value {
 
 pub const PASSWORD: &str = "Palm trees at seven";
 
+/// The refresh token in an answer's cookie, after checking that the cookie
+/// is locked down and that the body holds no refresh token.
+pub fn web_cookie(r: &Resp) -> String {
+    let c = r.header("set-cookie").unwrap_or_else(|| panic!("no cookie: {r:?}"));
+    for part in ["Path=/v1/auth", "HttpOnly", "Secure", "SameSite=Strict", "Max-Age=2592000"] {
+        assert!(c.contains(part), "{c} lacks {part}");
+    }
+    assert!(r.json.get("refresh_token").is_none(), "a script could read the refresh token: {r:?}");
+    c.split(';').next().unwrap().strip_prefix("palmline_refresh=").unwrap().to_owned()
+}
+
+/// Whether an answer clears the refresh cookie.
+pub fn clears_cookie(r: &Resp) -> bool {
+    r.header("set-cookie").is_some_and(|c| c.starts_with("palmline_refresh=;") && c.contains("Max-Age=0"))
+}
+
 pub fn token(tokens: &Value) -> String {
     tokens["access_token"].as_str().unwrap().to_owned()
 }
@@ -223,6 +250,11 @@ impl Resp {
 
 /// One HTTP/1.1 request (`Connection: close`).
 pub async fn http(method: &str, url: &str, token: Option<&str>, body: Option<Vec<u8>>, content_type: &str) -> Resp {
+    http_with(method, url, token, &[], body, content_type).await
+}
+
+/// One HTTP/1.1 request with extra headers.
+pub async fn http_with(method: &str, url: &str, token: Option<&str>, extra: &[(&str, &str)], body: Option<Vec<u8>>, content_type: &str) -> Resp {
     let rest = url.strip_prefix("http://").expect("http only");
     let (host, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
     let mut s = tokio::net::TcpStream::connect(host).await.expect("connect");
@@ -233,6 +265,9 @@ pub async fn http(method: &str, url: &str, token: Option<&str>, body: Option<Vec
     }
     if let Some(t) = token {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    for (k, v) in extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
     s.write_all(req.as_bytes()).await.unwrap();

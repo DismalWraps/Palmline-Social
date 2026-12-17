@@ -124,6 +124,13 @@ save uploads up to 4 MiB as raw bytes); errors are
 - **Tokens:** access tokens live 15 minutes (an HMAC format of our own,
   checked without the database); refresh tokens live 30 days, rotate on
   every use, and a reused one ends its device.
+- **The website** signs in with the same endpoints and the header
+  `X-Palmline-Web: 1`. Its refresh token is never in a body: it is an
+  `HttpOnly; Secure; SameSite=Strict` cookie on `/v1/auth` only, and the
+  access token stays in the page's memory. An access token issued that way
+  is refused for any change that comes without the header (403
+  `web_header_needed`). Without the header nothing changes: the launcher
+  gets its tokens in the body as before, and a cookie is ignored.
 - **Discord:** the launcher opens the browser and polls; nothing listens on
   the PC. The API keeps only the Discord user ID (and the avatar hash for
   the Discord avatar, served through the API). Outgoing HTTPS goes through

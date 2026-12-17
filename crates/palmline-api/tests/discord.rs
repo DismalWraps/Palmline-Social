@@ -8,7 +8,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{App, PASSWORD, Resp, http, token};
+use common::{App, PASSWORD, Resp, http, token, web_cookie};
 use palmline_api::config::DiscordConfig;
 use palmline_api::fake_discord::{FakeConfig, PNG};
 use serde_json::{Value, json};
@@ -92,6 +92,47 @@ async fn a_new_player_signs_up_with_discord_and_comes_back() {
     assert_eq!(stored, vec!["555000111".to_owned()]);
     // Discord is the only way in: no unlink.
     assert_eq!(app.call("DELETE", "/v1/me/discord", Some(&token(&f.json)), None).await.error(), "last_login_method");
+    app.stop().await;
+}
+
+/// The website's poll (with its header).
+async fn web_poll(app: &App, begin: &Value) -> Resp {
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    app.web("POST", "/v1/auth/discord/poll", None, None, Some(json!({ "pending_id": begin["pending_id"], "poll_secret": begin["poll_secret"] }))).await
+}
+
+#[tokio::test]
+async fn the_website_signs_in_with_discord_and_gets_a_cookie() {
+    let Some(app) = app_with_fake().await else { return };
+    let b = app.web("POST", "/v1/auth/discord/begin", None, None, Some(json!({ "device_label": "Web browser" }))).await;
+    assert_eq!(b.status, 200, "{b:?}");
+    assert_eq!(web_poll(&app, &b.json).await.json["state"], "waiting");
+    assert_eq!(browser(&b.json, "555000222", None).await.status, 200);
+    let p = web_poll(&app, &b.json).await;
+    assert_eq!(p.json["state"], "needs_name", "{p:?}");
+    assert!(p.header("set-cookie").is_none(), "no tokens yet, no cookie");
+    let f = app.web("POST", "/v1/auth/discord/finish", None, None, Some(json!({ "signup_token": p.json["signup_token"], "display_name": "Webdisco" }))).await;
+    assert_eq!(f.status, 200, "{f:?}");
+    web_cookie(&f);
+    assert_eq!(f.json["recovery_codes"].as_array().unwrap().len(), 10);
+    let me = app.get("/v1/me", &token(&f.json)).await;
+    assert_eq!(me.json["name"], "Webdisco");
+    // Back another day: the poll that signs in sets the cookie too.
+    let b2 = app.web("POST", "/v1/auth/discord/begin", None, None, Some(json!({ "device_label": "Web browser" }))).await.json;
+    assert_eq!(browser(&b2, "555000222", None).await.status, 200);
+    let done = web_poll(&app, &b2).await;
+    assert_eq!(done.json["state"], "done", "{done:?}");
+    let cookie = web_cookie(&done);
+    let r = app.web("POST", "/v1/auth/refresh", None, Some(&cookie), None).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    web_cookie(&r);
+    // The launcher's poll is as before: the refresh token in the body, no cookie.
+    let b3 = app.post("/v1/auth/discord/begin", None, json!({ "device_label": "Test PC" })).await.json;
+    assert_eq!(browser(&b3, "555000222", None).await.status, 200);
+    let l = poll(&app, &b3).await;
+    assert_eq!(l.json["state"], "done", "{l:?}");
+    assert!(l.json["refresh_token"].as_str().unwrap().starts_with("pr1."));
+    assert!(l.header("set-cookie").is_none());
     app.stop().await;
 }
 

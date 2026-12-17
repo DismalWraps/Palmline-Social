@@ -15,11 +15,13 @@
 //!   too (theft detection).
 //! - **Recovery** with a code signs every device out.
 //! - Every step leaves a security event the player can read (no address).
+//! - The website signs in through the same endpoints with the header
+//!   `X-Palmline-Web: 1`; its refresh token is a cookie ([`crate::web`]).
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,7 +31,7 @@ use crate::error::{ApiError, ApiResult, Body};
 use crate::limits::{ClientIp, per_day, per_hour, per_min};
 use crate::passwords::{Kind, check_new_password};
 use crate::tokens::{ACCESS_SECS, REFRESH_SECS, issue_access, new_refresh, refresh_hash, sha256};
-use crate::{AppState, Auth, ids, names, now_unix};
+use crate::{AppState, Auth, ids, names, now_unix, web};
 
 /// Recovery codes in a set.
 pub const RECOVERY_CODES: usize = 10;
@@ -299,7 +301,7 @@ pub struct ConfirmIn {
     pub code: String,
 }
 
-pub async fn register_confirm(State(s): State<AppState>, Body(b): Body<ConfirmIn>) -> ApiResult<Json<Value>> {
+pub async fn register_confirm(State(s): State<AppState>, headers: HeaderMap, Body(b): Body<ConfirmIn>) -> ApiResult<Response> {
     let mut tx = s.pool.begin().await?;
     let row = sqlx::query(
         "SELECT p.account_id, p.confirm_index, p.device_label, c.code_hash FROM pending_signups p
@@ -326,7 +328,7 @@ pub async fn register_confirm(State(s): State<AppState>, Body(b): Body<ConfirmIn
     let label: String = row.get("device_label");
     let tokens = sign_in(&mut tx, &s, account, &label, "signup").await?;
     tx.commit().await?;
-    Ok(Json(tokens))
+    web::deliver(&s, web::is_web(&headers), tokens)
 }
 
 // ------------------------------------------------------------------ login
@@ -401,7 +403,7 @@ pub async fn cancel_deletion(conn: &mut PgConnection, account: i64) -> ApiResult
     Ok(r.rows_affected() > 0)
 }
 
-pub async fn login(State(s): State<AppState>, ip: axum::Extension<ClientIp>, Body(b): Body<LoginIn>) -> ApiResult<Json<Value>> {
+pub async fn login(State(s): State<AppState>, ip: axum::Extension<ClientIp>, headers: HeaderMap, Body(b): Body<LoginIn>) -> ApiResult<Response> {
     s.limits.check(&format!("login:{}", ip.key()), per_min(10))?;
     let Ok(login_key) = names::login_key(&b.login_id) else {
         s.hasher.verify_nothing(&b.password).await?;
@@ -433,7 +435,7 @@ pub async fn login(State(s): State<AppState>, ip: axum::Extension<ClientIp>, Bod
     cancel_deletion(&mut tx, account).await?;
     let tokens = sign_in(&mut tx, &s, account, &device_label(b.device_label.as_deref()), "password").await?;
     tx.commit().await?;
-    Ok(Json(tokens))
+    web::deliver(&s, web::is_web(&headers), tokens)
 }
 
 #[derive(Deserialize)]
@@ -442,9 +444,30 @@ pub struct RefreshIn {
     pub refresh_token: String,
 }
 
-pub async fn refresh(State(s): State<AppState>, Body(b): Body<RefreshIn>) -> ApiResult<Json<Value>> {
-    let invalid = || ApiError::new(StatusCode::UNAUTHORIZED, "invalid_token", "this sign-in has ended; sign in again");
-    let hash = refresh_hash(&b.refresh_token).ok_or_else(invalid)?;
+fn invalid_token() -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, "invalid_token", "this sign-in has ended; sign in again")
+}
+
+/// `POST /auth/refresh`: the launcher sends `{ refresh_token }`; the website
+/// sends only its header, and the token comes from the cookie (an ended
+/// one is cleared).
+pub async fn refresh(State(s): State<AppState>, headers: HeaderMap, body: Result<Body<RefreshIn>, ApiError>) -> ApiResult<Response> {
+    if web::is_web(&headers) {
+        let Some(token) = web::cookie_token(&headers) else { return Ok(web::clearing(invalid_token().into_response())) };
+        return match rotate(&s, &token).await {
+            Ok(tokens) => web::deliver(&s, true, tokens),
+            Err(e) if e.status == StatusCode::UNAUTHORIZED => Ok(web::clearing(e.into_response())),
+            Err(e) => Err(e),
+        };
+    }
+    let Body(b) = body?;
+    Ok(Json(rotate(&s, &b.refresh_token).await?).into_response())
+}
+
+/// Replaces a refresh token by a new one (and a new access token).
+async fn rotate(s: &AppState, token: &str) -> ApiResult<Value> {
+    let invalid = invalid_token;
+    let hash = refresh_hash(token).ok_or_else(invalid)?;
     let mut tx = s.pool.begin().await?;
     let row = sqlx::query(
         "SELECT t.id, t.replaced_at, t.expires_at > now() AS live, d.id AS device, d.account_id, d.revoked_at, d.label
@@ -484,9 +507,9 @@ pub async fn refresh(State(s): State<AppState>, Body(b): Body<RefreshIn>) -> Api
         .bind(REFRESH_SECS as f64)
         .execute(&mut *tx)
         .await?;
-    let tokens = tokens_json(&mut tx, &s, account, device, &new).await?;
+    let tokens = tokens_json(&mut tx, s, account, device, &new).await?;
     tx.commit().await?;
-    Ok(Json(tokens))
+    Ok(tokens)
 }
 
 #[derive(Deserialize, Default)]
@@ -496,13 +519,18 @@ pub struct LogoutIn {
     pub refresh_token: Option<String>,
 }
 
-pub async fn logout(State(s): State<AppState>, auth: Auth, body: axum::body::Bytes) -> ApiResult<StatusCode> {
+pub async fn logout(State(s): State<AppState>, auth: Auth, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult<Response> {
     // The body is optional: `{ "refresh_token": … }` also ends that token's device.
-    let b: LogoutIn = if body.iter().all(u8::is_ascii_whitespace) {
+    let mut b: LogoutIn = if body.iter().all(u8::is_ascii_whitespace) {
         LogoutIn::default()
     } else {
         serde_json::from_slice(&body).map_err(|e| ApiError::bad("bad_request", e.to_string()))?
     };
+    // The website's cookie ends its device too, and is cleared.
+    let web = web::is_web(&headers);
+    if web && b.refresh_token.is_none() {
+        b.refresh_token = web::cookie_token(&headers);
+    }
     let mut tx = s.pool.begin().await?;
     let mut devices = vec![auth.device];
     if let Some(h) = b.refresh_token.as_deref().and_then(refresh_hash) {
@@ -520,7 +548,8 @@ pub async fn logout(State(s): State<AppState>, auth: Auth, body: axum::body::Byt
         .await?;
     security_event(&mut tx, auth.account, "logout", json!({})).await?;
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    let done = StatusCode::NO_CONTENT.into_response();
+    Ok(if web { web::clearing(done) } else { done })
 }
 
 // ------------------------------------------------------------------ recovery
@@ -535,7 +564,7 @@ pub struct RecoverIn {
     pub device_label: Option<String>,
 }
 
-pub async fn recover(State(s): State<AppState>, ip: axum::Extension<ClientIp>, Body(b): Body<RecoverIn>) -> ApiResult<Json<Value>> {
+pub async fn recover(State(s): State<AppState>, ip: axum::Extension<ClientIp>, headers: HeaderMap, Body(b): Body<RecoverIn>) -> ApiResult<Response> {
     s.limits.check(&format!("login:{}", ip.key()), per_min(10))?;
     let invalid = || ApiError::new(StatusCode::UNAUTHORIZED, "invalid_recovery", "the login ID or the recovery code is wrong");
     let login_key = names::login_key(&b.login_id).map_err(|_| invalid())?;
@@ -587,7 +616,7 @@ pub async fn recover(State(s): State<AppState>, ip: axum::Extension<ClientIp>, B
     let mut tokens = sign_in(&mut tx, &s, account, &device_label(b.device_label.as_deref()), "recovery").await?;
     tx.commit().await?;
     tokens["codes_left"] = json!(left);
-    Ok(Json(tokens))
+    web::deliver(&s, web::is_web(&headers), tokens)
 }
 
 // ------------------------------------------------------------------ account security

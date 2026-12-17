@@ -22,6 +22,8 @@
 //! - [`hubs`]: the internal channel the hubs report on.
 //! - [`logreports`]: log reports the launchers send by the player's choice,
 //!   their checks, retention and the project's admin view.
+//! - [`web`]: sessions of the website's account area (the refresh token
+//!   as a cookie, the `X-Palmline-Web` header).
 //! - [`admin`]: the admin command line (`palmline-admin`).
 //! - [`fake_discord`]: a stand-in for Discord's OAuth endpoints, for
 //!   development and tests only.
@@ -48,6 +50,7 @@ pub mod sessions;
 pub mod stream;
 pub mod sync;
 pub mod tokens;
+pub mod web;
 pub mod words;
 
 use std::net::SocketAddr;
@@ -56,7 +59,7 @@ use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -131,6 +134,10 @@ impl FromRequestParts<AppState> for Auth {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let t = bearer(parts).ok_or_else(ApiError::unauthorized)?;
         let c = tokens::verify_access(&state.config.access_key, t, now_unix()).ok_or_else(ApiError::unauthorized)?;
+        // A web session changes nothing without the website's header (see `web`).
+        if c.web && !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) && !web::is_web(&parts.headers) {
+            return Err(ApiError::forbidden("web_header_needed", "a change from the website needs the header X-Palmline-Web: 1"));
+        }
         Ok(Auth { account: c.account, device: c.device })
     }
 }
